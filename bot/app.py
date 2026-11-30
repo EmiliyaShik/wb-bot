@@ -26,7 +26,7 @@ from telegram.request import HTTPXRequest
 
 from bot import netwatch, payments, texts, webserver
 from bot.handlers import menu, register_all
-from core import audit, config, crypto, db, queue, scheduler
+from core import audit, backup, config, crypto, db, queue, scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +263,10 @@ def startup() -> dict:
     hush_url_logging()
     hide_secrets_in_logs()
     config.data_dir().mkdir(parents=True, exist_ok=True)
+    # Подготовленный командой /restore снимок подставляется здесь, до первого
+    # открытия базы. Под живым соединением подмена файла означала бы не
+    # обновлённые данные, а испорченные, поэтому момент ровно один: старт.
+    restored = backup.apply_pending()
     version = db.migrate()
 
     admins = config.admin_ids()
@@ -284,6 +288,11 @@ def startup() -> dict:
             "принимать нельзя. " + crypto.KEY_HINT,
             level="warning",
         )
+
+    # Запись о замене базы идёт после миграций: до них писать некуда, а
+    # лечь она должна в ту самую базу, которую подставили.
+    if restored:
+        audit.log("backup", None, restored)
 
     audit.log(
         "system",

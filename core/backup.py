@@ -26,6 +26,7 @@ from __future__ import annotations
 import gzip
 import logging
 import shutil
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -189,6 +190,174 @@ def sweep(path: str | Path | None = None) -> int:
         except OSError as error:
             logger.warning("обломок %s не удалился: %s", file.name, error)
     return removed
+
+
+# --- обратная сторона: подстановка присланного снимка ---------------------
+#
+# Загрузить в панель хостинга сам файл базы нельзя: их обработчик читает
+# загружаемое целиком в память и на ста мегабайтах падает с «Allowed memory
+# size exhausted». Архив в несколько мегабайт проходит свободно, поэтому
+# распаковкой занимается бот.
+#
+# Имя входящего файла фиксированное и отличается от имени снимка нарочно.
+# Снимки называются `wbrentgen-<дата>.db.gz`, и `sweep` их подбирает как
+# мусор; попади архив владельца под тот же шаблон, бот стёр бы его при
+# ближайшем запуске, прямо перед тем, как его собрались развернуть.
+INCOMING_NAME = "restore.db.gz"
+
+# Распакованная база ждёт здесь до перезапуска. Подменять файл на ходу
+# нельзя: соединение с базой в этом процессе живёт долго, и подмена под
+# открытым соединением это испорченные данные, а не обновлённые.
+STAGED_NAME = "restore.staged.db"
+
+# Прежняя база не удаляется, а отходит в сторону под этим именем: пока не
+# убедились, что переехало хорошо, откат должен оставаться возможным.
+REPLACED_FMT = "replaced-{stamp}.db"
+
+# Без этих таблиц это не наша база, а чей-то чужой файл.
+REQUIRED_TABLES = frozenset({"clients", "wb_tokens", "module_access", "fin_rows"})
+
+
+class RestoreProblem(Exception):
+    """Присланный файл развернуть нельзя. Причина написана словами."""
+
+
+@dataclass(frozen=True)
+class Incoming:
+    """Что нашлось внутри присланного архива. Показывается владельцу до замены."""
+
+    size: int
+    clients: int
+    fin_rows: int
+
+
+def unpacked_size(archive: Path) -> int:
+    """Размер распакованного по хвосту gzip, не распаковывая сам файл.
+
+    Нужен, чтобы отказаться заранее, если места под базу не хватит. В хвосте
+    gzip лежит размер по модулю четырёх гигабайт; для базы бота этого с
+    запасом достаточно, а гадать по степени сжатия нельзя: у JSON она
+    двадцатикратная, и ошибка вышла бы в разы.
+    """
+    with open(archive, "rb") as file:
+        file.seek(-4, 2)
+        return int.from_bytes(file.read(4), "little")
+
+
+def incoming(path: str | Path | None = None) -> Path | None:
+    """Присланный архив, если владелец его загрузил."""
+    archive = _data_dir(path) / INCOMING_NAME
+    return archive if archive.exists() else None
+
+
+def stage(archive: Path, path: str | Path | None = None) -> Incoming:
+    """Распаковывает и проверяет архив, оставляя базу ждать перезапуска.
+
+    Ничего не заменяет. Это главное свойство: команда владельца только
+    готовит файл, а подмена происходит при старте, когда базу ещё никто не
+    открыл. Значит, испорченный архив не может стать боевой базой: он не
+    пройдёт проверку и будет удалён.
+    """
+    folder = _data_dir(path)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    need = int(unpacked_size(archive) * 1.1)
+    free = shutil.disk_usage(folder).free
+    if free < need:
+        raise NotEnoughSpace(need, free)
+
+    staged = folder / STAGED_NAME
+    staged.unlink(missing_ok=True)
+
+    try:
+        with gzip.open(archive, "rb") as packed, open(staged, "wb") as out:
+            shutil.copyfileobj(packed, out, 1024 * 1024)
+    except (OSError, EOFError, gzip.BadGzipFile) as error:
+        staged.unlink(missing_ok=True)
+        raise RestoreProblem(f"архив не распаковался: {error}") from error
+
+    try:
+        return _inspect(staged)
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _inspect(file: Path) -> Incoming:
+    """Проверяет, что распакованное это целая база бота, а не что попало.
+
+    Соединение здесь своё, а не через `core.db`: это ещё не наша база, её
+    нельзя заводить в общий кеш соединений и уж точно нельзя мигрировать.
+    """
+    conn = sqlite3.connect(str(file))
+    try:
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RestoreProblem(
+                "файл повреждён: проверка целостности SQLite не прошла"
+            )
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = ?", ("table",)
+            )
+        }
+        missing = REQUIRED_TABLES - names
+        if missing:
+            raise RestoreProblem(
+                "это не база бота, в ней нет таблиц: " + ", ".join(sorted(missing))
+            )
+        clients = conn.execute("SELECT count(*) FROM clients").fetchone()[0]
+        rows = conn.execute("SELECT count(*) FROM fin_rows").fetchone()[0]
+    except sqlite3.DatabaseError as error:
+        raise RestoreProblem(f"файл не читается как база: {error}") from error
+    finally:
+        conn.close()
+    return Incoming(size=file.stat().st_size, clients=int(clients), fin_rows=int(rows))
+
+
+def pending(path: str | Path | None = None) -> Path | None:
+    """Распакованная база, ждущая перезапуска."""
+    staged = _data_dir(path) / STAGED_NAME
+    return staged if staged.exists() else None
+
+
+def apply_pending(path: str | Path | None = None) -> str | None:
+    """Подставляет подготовленную базу. Зовётся при запуске, до миграций.
+
+    Порядок здесь не случайный. Прежняя база уходит в сторону вместе со
+    своими `-wal` и `-shm`: эти два файла принадлежат именно ей, и
+    оставленный рядом чужой `-wal` новая база приняла бы за свой. Удалять
+    прежнюю нельзя: пока не убедились, что переехало хорошо, откат это
+    переименование обратно, а не восстановление из ничего.
+    """
+    staged = pending(path)
+    if staged is None:
+        return None
+
+    # Соединений с базой быть не должно: зовут эту функцию до первого
+    # открытия. Но полагаться на порядок вызовов тут нельзя, цена ошибки
+    # слишком велика. Windows на открытом файле просто откажет, а Linux
+    # переименует молча, вытащив файл из-под живого соединения, и это
+    # испорченные данные вместо честного отказа.
+    db.close_all()
+
+    target = Path(path) if path is not None else config.db_path()
+    folder = target.parent
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    replaced = folder / REPLACED_FMT.format(stamp=stamp)
+
+    if target.exists():
+        target.replace(replaced)
+        for suffix in ("-wal", "-shm"):
+            side = folder / (target.name + suffix)
+            if side.exists():
+                side.replace(folder / (replaced.name + suffix))
+
+    staged.replace(target)
+    return (
+        f"База заменена присланным снимком. Прежняя сохранена как {replaced.name}, "
+        f"её можно удалить, когда убедитесь, что всё на месте."
+    )
 
 
 def human(size: int) -> str:

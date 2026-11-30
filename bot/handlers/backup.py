@@ -167,6 +167,92 @@ async def backup_command(update, context, *, path: str | Path | None = None) -> 
     )
 
 
+RESTORE_NO_FILE = (
+    "Архива не вижу. Чтобы развернуть снимок, загрузите его через файловый "
+    "менеджер хостинга в папку <code>/app/data</code> под именем "
+    "<code>{name}</code> и повторите команду.\n\n"
+    "Имя важное: у снимков бота имена с датой, и такие файлы он считает "
+    "мусором и убирает при запуске. Ваш архив под этим именем он не тронет."
+)
+
+RESTORE_WAIT = (
+    "Распаковываю и проверяю архив. Базу пока не трогаю: сначала убеждаюсь, "
+    "что присланное вообще читается."
+)
+
+RESTORE_DONE = (
+    "Архив развернулся и проверку прошёл.\n\n"
+    "Внутри: кабинетов {clients}, строк отчёта о реализации {rows}, "
+    "размер {size}.\n\n"
+    "<b>База ещё не заменена.</b> Замена произойдёт при следующем запуске "
+    "бота: подменять файл под работающим ботом нельзя, это испортило бы "
+    "данные. Перезапустите бота в панели хостинга.\n\n"
+    "Прежняя база не удаляется, а отходит в сторону: если что-то пойдёт не "
+    "так, её можно вернуть."
+)
+
+RESTORE_BAD = (
+    "Разворачивать не буду: {reason}\n\n"
+    "Нынешняя база цела и работает: до проверки я её не трогаю вовсе."
+)
+
+
+async def restore_command(update, context, *, path: str | Path | None = None) -> None:
+    owner = _owner(update)
+    if owner is None:
+        return
+
+    archive = backup.incoming(path)
+    if archive is None:
+        await _reply(update, RESTORE_NO_FILE, name=backup.INCOMING_NAME)
+        return
+
+    await _reply(update, RESTORE_WAIT)
+
+    try:
+        found = await asyncio.to_thread(backup.stage, archive, path)
+    except backup.NotEnoughSpace as error:
+        await _reply(
+            update,
+            NO_SPACE,
+            need=backup.human(error.need),
+            free=backup.human(error.free),
+        )
+        audit.log("backup", None, "снимок не развёрнут: мало места", level="warning", path=path)
+        return
+    except backup.RestoreProblem as error:
+        await _reply(update, RESTORE_BAD, reason=str(error))
+        audit.log("backup", None, f"снимок не развёрнут: {error}", level="warning", path=path)
+        return
+    except Exception as error:  # noqa: BLE001
+        logger.exception("снимок не развернулся")
+        await _reply(update, FAILED, reason=_reason(error))
+        audit.log("backup", None, f"снимок не развёрнут: {error}", level="error", path=path)
+        return
+
+    # Архив помечается использованным: иначе повтор команды развернул бы его
+    # второй раз поверх уже подготовленного файла.
+    try:
+        archive.replace(archive.with_name(archive.name + ".applied"))
+    except OSError as error:
+        logger.warning("архив не переименовался: %s", error)
+
+    await _reply(
+        update,
+        RESTORE_DONE,
+        clients=found.clients,
+        rows=found.fin_rows,
+        size=backup.human(found.size),
+    )
+    audit.log(
+        "backup",
+        None,
+        f"снимок развёрнут и ждёт перезапуска: кабинетов {found.clients}, "
+        f"строк отчёта {found.fin_rows}",
+        path=path,
+    )
+
+
 def register(app, *, path: str | Path | None = None) -> None:
     """Сам себя регистрирует: bot/app.py никто не трогает."""
     # Обломки прошлых снимков подбираются при запуске: если бота погасили
@@ -176,3 +262,4 @@ def register(app, *, path: str | Path | None = None) -> None:
     except OSError as error:
         logger.warning("обломки снимков не убрались: %s", error)
     app.add_handler(CommandHandler("backup", functools.partial(backup_command, path=path)))
+    app.add_handler(CommandHandler("restore", functools.partial(restore_command, path=path)))

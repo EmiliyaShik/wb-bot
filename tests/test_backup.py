@@ -231,3 +231,144 @@ async def test_the_owner_learns_about_lack_of_space(filled, owner, monkeypatch):
 
     assert "мало места" in message.sent[-1]
     assert "бот работает как работал" in message.sent[-1]
+
+
+# --- разворачивание присланного снимка ---------------------------------------
+
+
+def put_archive(db_file: Path) -> Path:
+    """Кладёт рядом с базой архив под тем именем, которое ждёт команда."""
+    snapshot = backup.make(db_file)
+    archive = db_file.parent / backup.INCOMING_NAME
+    archive.write_bytes(snapshot.files[0].read_bytes())
+    backup.clear(snapshot)
+    return archive
+
+
+def test_restore_prepares_but_does_not_replace(filled):
+    """Главное свойство: до перезапуска живая база не трогается вовсе."""
+    before = filled.read_bytes()
+    archive = put_archive(filled)
+
+    found = backup.stage(archive, filled)
+
+    assert found.clients == 1
+    assert backup.pending(filled) is not None
+    assert filled.read_bytes() == before
+
+
+def test_a_broken_archive_never_becomes_the_base(filled):
+    archive = filled.parent / backup.INCOMING_NAME
+    archive.write_bytes("это не архив".encode("utf-8"))
+
+    with pytest.raises(backup.RestoreProblem):
+        backup.stage(archive, filled)
+
+    assert backup.pending(filled) is None
+
+
+def test_someone_elses_database_is_refused(filled, tmp_path):
+    """Целый файл SQLite, но не наш: таблиц бота в нём нет."""
+    alien = tmp_path / "alien.db"
+    conn = sqlite3.connect(alien)
+    conn.execute("create table shopping (item text)")
+    conn.commit()
+    conn.close()
+
+    archive = filled.parent / backup.INCOMING_NAME
+    with gzip.open(archive, "wb") as packed:
+        packed.write(alien.read_bytes())
+
+    with pytest.raises(backup.RestoreProblem) as problem:
+        backup.stage(archive, filled)
+
+    assert "не база бота" in str(problem.value)
+    assert backup.pending(filled) is None
+
+
+def test_the_swap_keeps_the_old_base_aside(filled):
+    archive = put_archive(filled)
+    backup.stage(archive, filled)
+
+    message = backup.apply_pending(filled)
+
+    assert message and "Прежняя сохранена" in message
+    assert filled.exists() and backup.pending(filled) is None
+    assert list(filled.parent.glob("replaced-*.db")), "откатиться стало не на что"
+
+
+def test_the_old_wal_does_not_follow_the_new_base(filled):
+    """Чужой -wal рядом с новой базой она приняла бы за свой."""
+    wal = filled.parent / (filled.name + "-wal")
+    wal.write_bytes(b"old wal")
+    archive = put_archive(filled)
+    backup.stage(archive, filled)
+
+    backup.apply_pending(filled)
+
+    assert not wal.exists()
+    assert list(filled.parent.glob("replaced-*.db-wal")), "старый -wal потерян"
+
+
+def test_without_a_prepared_file_the_start_changes_nothing(filled):
+    before = filled.read_bytes()
+
+    assert backup.apply_pending(filled) is None
+    assert filled.read_bytes() == before
+
+
+def test_sweep_does_not_eat_the_incoming_archive(filled):
+    """Иначе бот стёр бы присланный архив при запуске, перед разворачиванием."""
+    archive = put_archive(filled)
+
+    backup.sweep(filled)
+
+    assert archive.exists()
+
+
+# --- команда /restore --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_restore_is_silent_for_a_stranger(filled, owner):
+    message = FakeMessage("/restore")
+
+    await handler.restore_command(FakeUpdate(STRANGER, message), Ctx(), path=filled)
+
+    assert message.sent == []
+
+
+@pytest.mark.asyncio
+async def test_restore_says_where_to_put_the_file(filled, owner):
+    message = FakeMessage("/restore")
+
+    await handler.restore_command(FakeUpdate(OWNER, message), Ctx(), path=filled)
+
+    assert backup.INCOMING_NAME in message.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_restore_marks_the_archive_as_used(filled, owner):
+    """Иначе повтор команды развернул бы тот же архив поверх готового."""
+    archive = put_archive(filled)
+    message = FakeMessage("/restore")
+
+    await handler.restore_command(FakeUpdate(OWNER, message), Ctx(), path=filled)
+
+    assert not archive.exists()
+    assert (filled.parent / (backup.INCOMING_NAME + ".applied")).exists()
+    assert "ещё не заменена" in message.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_restore_names_the_reason_and_keeps_the_base(filled, owner):
+    archive = filled.parent / backup.INCOMING_NAME
+    archive.write_bytes("мусор".encode("utf-8"))
+    before = filled.read_bytes()
+    message = FakeMessage("/restore")
+
+    await handler.restore_command(FakeUpdate(OWNER, message), Ctx(), path=filled)
+
+    assert "не распаковался" in message.sent[-1]
+    assert "цела и работает" in message.sent[-1]
+    assert filled.read_bytes() == before
