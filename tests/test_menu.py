@@ -47,7 +47,7 @@ HANDLERS = ROOT / "bot" / "handlers"
 # должен падать, когда админскую команду тихо пустят в общее меню.
 OWNER_ONLY = {
     "stats", "acts", "grant", "revoke", "tasks", "trace", "diag", "testpay",
-    "news", "newswho",
+    "news", "newswho", "backup",
 }
 
 
