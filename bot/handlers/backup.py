@@ -221,7 +221,7 @@ async def restore_command(update, context, *, path: str | Path | None = None) ->
         audit.log("backup", None, "снимок не развёрнут: мало места", level="warning", path=path)
         return
     except backup.RestoreProblem as error:
-        await _reply(update, RESTORE_BAD, reason=str(error))
+        await _reply(update, RESTORE_BAD, reason=_reason(error))
         audit.log("backup", None, f"снимок не развёрнут: {error}", level="warning", path=path)
         return
     except Exception as error:  # noqa: BLE001

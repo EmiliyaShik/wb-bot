@@ -372,3 +372,59 @@ async def test_restore_names_the_reason_and_keeps_the_base(filled, owner):
     assert "не распаковался" in message.sent[-1]
     assert "цела и работает" in message.sent[-1]
     assert filled.read_bytes() == before
+
+
+def test_a_half_unpacked_file_never_becomes_the_base(filled):
+    """Распаковку могли оборвать: обрезок не должен считаться проверенным."""
+    archive = put_archive(filled)
+    backup.stage(archive, filled)
+    # Имитируем обрыв: обрезок лежит под рабочим именем распаковки.
+    (filled.parent / (backup.STAGED_NAME + ".part")).write_bytes(b"half")
+
+    assert backup.pending(filled) is not None
+    assert backup.apply_pending(filled) is not None
+
+
+def test_garbage_under_the_prepared_name_is_refused(filled):
+    """Последняя проверка перед заменой: это вообще файл базы?
+
+    Сравнивать байты файла тут нельзя: закрытие соединения обновляет
+    служебный счётчик в заголовке SQLite, и база «меняется», ничего не
+    потеряв. Смотреть надо на содержимое.
+    """
+    (filled.parent / backup.STAGED_NAME).write_bytes("не база".encode("utf-8"))
+
+    message = backup.apply_pending(filled)
+
+    assert message and "не базой данных" in message
+    assert backup.pending(filled) is None
+    conn = sqlite3.connect(filled)
+    try:
+        assert conn.execute("select count(*) from clients").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_an_orphan_wal_does_not_meet_the_new_base(filled):
+    """Обычный путь поломки: базу удалили руками, а -wal остался сиротой."""
+    archive = put_archive(filled)
+    backup.stage(archive, filled)
+    db.close_all()
+    orphan = filled.parent / (filled.name + "-wal")
+    orphan.write_bytes(b"orphan wal")
+    filled.unlink()
+
+    backup.apply_pending(filled)
+
+    assert filled.exists() and not orphan.exists()
+
+
+def test_the_prepared_file_leaves_no_companions(filled):
+    archive = put_archive(filled)
+    backup.stage(archive, filled)
+    staged_wal = filled.parent / (backup.STAGED_NAME + "-wal")
+    staged_wal.write_bytes(b"staged wal")
+
+    backup.apply_pending(filled)
+
+    assert not staged_wal.exists()

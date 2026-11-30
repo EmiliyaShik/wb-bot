@@ -266,21 +266,31 @@ def stage(archive: Path, path: str | Path | None = None) -> Incoming:
     if free < need:
         raise NotEnoughSpace(need, free)
 
+    # Распаковка идёт в отдельное имя, и только проверенный файл получает имя
+    # подготовленного. Иначе оборванная на середине распаковка (перезапуск,
+    # кончившееся место) оставила бы обрезок под именем, которое запуск
+    # считает проверенным, и подставила бы полбазы. Переименование
+    # атомарное, промежуточного состояния у него нет.
+    part = folder / (STAGED_NAME + ".part")
     staged = folder / STAGED_NAME
+    part.unlink(missing_ok=True)
     staged.unlink(missing_ok=True)
 
     try:
-        with gzip.open(archive, "rb") as packed, open(staged, "wb") as out:
+        with gzip.open(archive, "rb") as packed, open(part, "wb") as out:
             shutil.copyfileobj(packed, out, 1024 * 1024)
     except (OSError, EOFError, gzip.BadGzipFile) as error:
-        staged.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         raise RestoreProblem(f"архив не распаковался: {error}") from error
 
     try:
-        return _inspect(staged)
+        found = _inspect(part)
     except Exception:
-        staged.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         raise
+
+    part.replace(staged)
+    return found
 
 
 def _inspect(file: Path) -> Incoming:
@@ -315,6 +325,20 @@ def _inspect(file: Path) -> Incoming:
     return Incoming(size=file.stat().st_size, clients=int(clients), fin_rows=int(rows))
 
 
+def _looks_like_sqlite(file: Path) -> bool:
+    """Беглая проверка перед самой заменой: это вообще файл базы?
+
+    Полная проверка целостности уже прошла при подготовке, и гонять её на
+    ста мегабайтах при каждом запуске незачем. А вот заглянуть в заголовок
+    дёшево, и это последнее препятствие между мусором и боевой базой.
+    """
+    try:
+        with open(file, "rb") as handle:
+            return handle.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 def pending(path: str | Path | None = None) -> Path | None:
     """Распакованная база, ждущая перезапуска."""
     staged = _data_dir(path) / STAGED_NAME
@@ -346,12 +370,30 @@ def apply_pending(path: str | Path | None = None) -> str | None:
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     replaced = folder / REPLACED_FMT.format(stamp=stamp)
 
+    if not _looks_like_sqlite(staged):
+        staged.unlink(missing_ok=True)
+        return (
+            "Подготовленный файл оказался не базой данных, замену не делаю. "
+            "Нынешняя база осталась на месте."
+        )
+
     if target.exists():
         target.replace(replaced)
-        for suffix in ("-wal", "-shm"):
-            side = folder / (target.name + suffix)
-            if side.exists():
+
+    # Спутники разбираются всегда, а не только когда прежняя база на месте.
+    # Обычный путь при поломке это «удалю базу и разверну снимок», и тогда
+    # `-wal` остаётся сиротой: новая база примет его за свой и накатит
+    # поверх свежих страниц чужие, а отличить его SQLite не может.
+    for suffix in ("-wal", "-shm"):
+        side = folder / (target.name + suffix)
+        if side.exists():
+            if replaced.exists():
                 side.replace(folder / (replaced.name + suffix))
+            else:
+                side.unlink()
+        # Свои спутники подготовленного файла тоже не должны пережить замену:
+        # после неё они оказались бы рядом с базой под чужим именем.
+        (folder / (staged.name + suffix)).unlink(missing_ok=True)
 
     staged.replace(target)
     return (
