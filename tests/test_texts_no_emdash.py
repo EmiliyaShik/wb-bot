@@ -26,7 +26,11 @@ LONG_DASHES = {
 }
 
 SKIP_DIRS = {".autopilot", ".git", "__pycache__", ".venv", "venv", "node_modules", "data"}
+# Документы оператора лежат разметкой, и это тоже наши тексты: их читает
+# клиент. Остальная документация проекта (`docs/`, `README`) в проверку не
+# входит, её читает разработчик.
 TEXT_SUFFIXES = {".py", ".toml", ".sql"}
+DOCUMENT_DIR = ROOT / "core" / "legal" / "documents"
 TEXT_NAMES = {".env.example", ".gitignore"}
 
 
@@ -37,6 +41,9 @@ def text_files() -> list[Path]:
             continue
         if any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts):
             continue
+        if path.parent == DOCUMENT_DIR and path.suffix == ".md":
+            found.append(path)
+            continue
         if path.suffix in TEXT_SUFFIXES or path.name in TEXT_NAMES:
             found.append(path)
     return found
@@ -44,7 +51,10 @@ def text_files() -> list[Path]:
 
 def test_there_is_something_to_check():
     names = {path.name for path in text_files()}
-    for expected in ("config.toml", "001_initial.sql", "texts.py", ".env.example", "bot.py"):
+    for expected in (
+        "config.toml", "001_initial.sql", "texts.py", ".env.example", "bot.py",
+        "politika.md",
+    ):
         assert expected in names, f"проверка не дошла до {expected}"
 
 

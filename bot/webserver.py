@@ -1,9 +1,14 @@
-"""Маленький веб-сервер в том же процессе, что и бот: приём оплаты.
+"""Маленький веб-сервер в том же процессе, что и бот: приём оплаты и документы.
 
-Один адрес и один метод: `POST /pay/webhook`, туда стучится Prodamus с
-уведомлением об оплате. Всё остальное получает 404, включая GET на тот же
-адрес: уведомление приходит только POST'ом, и отвечать на любопытный заход
+Приём оплаты это `POST /pay/webhook`, туда стучится Prodamus с уведомлением
+об оплате. GET на тот же адрес получает отказ 405 «метод не поддержан»:
+уведомление приходит только POST'ом, и отвечать на любопытный заход
 браузером нам нечего.
+
+Документы оператора (политика, согласия, оферта) живут на `GET /docs`. Они
+оказались здесь потому, что сервер уже есть, он на российской ноде и с
+готовым сертификатом, а прежнее место публикации из России не открывается
+(подробности и причины в `core/legal`). Всё остальное по-прежнему 404.
 
 Почему сервер живёт рядом с ботом, а не отдельным процессом: так советует
 хостинг, и так проще. Боту нужны та же база и тот же Telegram, а второй
@@ -18,8 +23,8 @@
 многочастного тела. Ошибка в нём выглядела бы как неверная подпись, то есть
 как потерянная оплата.
 
-Разметки и текстов для клиента тут нет: сервер отвечает платёжному сервису,
-а тот читает только код ответа.
+Текстов для клиента тут нет и теперь: страницы документов собирает
+`core/legal`, а сервер только раздаёт их и выбирает код ответа.
 """
 
 from __future__ import annotations
@@ -31,12 +36,25 @@ from typing import Any
 from aiohttp import web
 
 from bot import payments
-from core import audit, config
+from core import audit, config, legal
 
 logger = logging.getLogger(__name__)
 
 # Путь уведомления. Тот же, что владелец впишет в настройках Prodamus.
 PAY_PATH = "/pay/webhook"
+
+# Документы: список и страница документа.
+DOCS_PATH = legal.BASE
+DOC_PATH = f"{legal.BASE}/{{slug}}"
+
+# Браузеры и мессенджеры держат страницу документа недолго: редакция меняется
+# редко, но когда меняется, человек должен увидеть новую, а не вчерашнюю.
+DOCS_CACHE = "public, max-age=600"
+
+# О незаданных реквизитах владельцу говорится один раз на запуск: страницу
+# документа могут открывать много раз подряд, и чинится это всё равно одной
+# правкой переменных.
+_said_about: set[str] = set()
 
 # Порт, который ждёт хостинг. Это его число, а не наша настройка: то же
 # самое стоит в поле «Порт» карточки бота, снаружи на него проксируется 443,
@@ -89,8 +107,53 @@ def make_app(app: Any, path: str | Path | None = None) -> web.Application:
         code, body = await receive(fields, sign)
         return web.Response(status=code, text=body)
 
+    async def docs_index(request: web.Request) -> web.Response:
+        return web.Response(
+            text=legal.index(), content_type="text/html", charset="utf-8",
+            headers={"Cache-Control": DOCS_CACHE},
+        )
+
+    async def doc_page(request: web.Request) -> web.Response:
+        slug = request.match_info.get("slug", "")
+        document = legal.find(slug)
+        if document is None:
+            # Чужой заход по выдуманному адресу это не событие: отвечаем тем
+            # же, чем отвечает сервер на любой незнакомый путь.
+            raise web.HTTPNotFound()
+        nedostayot = legal.missing(document.slug)
+        if nedostayot:
+            if document.slug not in _said_about:
+                _said_about.add(document.slug)
+                audit.log(
+                    "legal",
+                    None,
+                    f"Документ «{document.title}» не отдаётся: не заданы "
+                    f"переменные {', '.join(nedostayot)}.",
+                    level="error",
+                )
+            return web.Response(
+                status=503, text=legal.not_ready_page(),
+                content_type="text/html", charset="utf-8",
+            )
+        stranica = legal.page(document.slug)
+        if stranica is None:
+            # Документ только что нашёлся в реестре, то есть сюда не попасть.
+            # Пустая страница вместо документа была бы хуже отказа: человек
+            # решил бы, что документа нет, а владелец ничего бы не узнал.
+            logger.error("документ %s нашёлся, но не собрался", document.slug)
+            raise web.HTTPNotFound()
+        return web.Response(
+            text=stranica, content_type="text/html",
+            charset="utf-8", headers={"Cache-Control": DOCS_CACHE},
+        )
+
     served = web.Application()
     served.router.add_post(PAY_PATH, handle)
+    served.router.add_get(DOCS_PATH, docs_index)
+    # Со слешем на конце и без него: человек приходит по ссылке из письма или
+    # из браузерной истории, и отказывать ему из-за слеша незачем.
+    served.router.add_get(f"{DOCS_PATH}/", docs_index)
+    served.router.add_get(DOC_PATH, doc_page)
     return served
 
 
@@ -118,7 +181,12 @@ async def start(app: Any, path: str | Path | None = None) -> Any:
             level="error",
         )
         return None
-    audit.log("webserver", None, f"Приём оплаты слушает порт {port}, путь {PAY_PATH}.")
+    audit.log(
+        "webserver",
+        None,
+        f"Приём оплаты слушает порт {port}, путь {PAY_PATH}. "
+        f"Документы отдаются по пути {DOCS_PATH}.",
+    )
     return runner
 
 
