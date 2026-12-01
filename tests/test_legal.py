@@ -21,7 +21,7 @@ import pytest
 from core import config, legal
 
 ZNACHENIYA = {
-    "SELLER_NAME": "Иванова Мария Петровна",
+    "SELLER_FIO": "Иванова Мария Петровна",
     "SELLER_NAME_DATIVE": "Ивановой Марии Петровне",
     "SELLER_INN": "000000000000",
     "SELLER_OGRNIP": "000000000000000",
@@ -124,12 +124,25 @@ def test_all_placeholders_are_known():
             assert name in legal.FIELDS, f"{item.file}: неизвестная подстановка {name}"
 
 
+def test_the_bank_form_of_the_name_is_not_used_in_documents():
+    """`SELLER_NAME` это получатель платежа, как его держит банк.
+
+    Там заглавные буквы и слово «индивидуальный предприниматель» внутри: в
+    счёте так и надо, иначе платёж не дойдёт, а в документе выходит
+    «индивидуальный предприниматель ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ ИВАНОВА
+    МАРИЯ ПЕТРОВНА». Один раз мы это уже опубликовали.
+    """
+    assert "SELLER_NAME" not in legal.FIELDS
+    for item in legal.DOCUMENTS:
+        assert "{{SELLER_NAME}}" not in legal.source(item.slug), item.file
+
+
 def test_each_document_names_the_operator():
     """Документ без названного оператора ничего не значит."""
     for item in legal.DOCUMENTS:
         text = legal.source(item.slug)
         imena = legal.used_fields(text)
-        assert "SELLER_NAME" in imena or "SELLER_NAME_DATIVE" in imena, item.file
+        assert "SELLER_FIO" in imena or "SELLER_NAME_DATIVE" in imena, item.file
 
 
 # --- подстановка -------------------------------------------------------------
@@ -138,18 +151,18 @@ def test_each_document_names_the_operator():
 def test_details_are_substituted(rekvizity):
     text = legal.fill(legal.source("politika"))
 
-    assert ZNACHENIYA["SELLER_NAME"] in text
+    assert ZNACHENIYA["SELLER_FIO"] in text
     assert "{{" not in text
 
 
 def test_a_missing_detail_is_named(monkeypatch):
-    monkeypatch.setenv("SELLER_NAME", ZNACHENIYA["SELLER_NAME"])
+    monkeypatch.setenv("SELLER_FIO", ZNACHENIYA["SELLER_FIO"])
     monkeypatch.delenv("SELLER_INN", raising=False)
 
     nedostayot = legal.missing("politika")
 
     assert "SELLER_INN" in nedostayot
-    assert "SELLER_NAME" not in nedostayot
+    assert "SELLER_FIO" not in nedostayot
 
 
 def test_an_empty_detail_leaves_the_placeholder_visible(monkeypatch):
