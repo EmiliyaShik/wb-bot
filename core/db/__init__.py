@@ -503,6 +503,49 @@ class AdminRepo:
         """Физически удаляет клиента и все его строки (внешние ключи с CASCADE)."""
         self._conn.execute("DELETE FROM clients WHERE id = ?", (int(client_id),))
 
+    # --- промокоды ---------------------------------------------------------
+    #
+    # Это не данные клиента, а список кодов самого владельца, поэтому они
+    # живут здесь, а не в repo(client_id). Единственное, что связывает код с
+    # клиентом, это отметка «кем погашен», и она нужна ровно для того, чтобы
+    # код не сработал дважды.
+
+    def promo_add(self, code: str, module: str, months: int, note: str = "") -> None:
+        """Заводит код. Повтор того же кода отвергается ключом таблицы."""
+        self._conn.execute(
+            "INSERT INTO promo_codes (code, module, months, note) VALUES (?, ?, ?, ?)",
+            (str(code), str(module), int(months), str(note)),
+        )
+
+    def promo(self, code: str) -> sqlite3.Row | None:
+        row = self._conn.execute(
+            "SELECT * FROM promo_codes WHERE code = ?", (str(code),)
+        ).fetchone()
+        return row
+
+    def promo_take(self, code: str, client_id: int, at: str) -> bool:
+        """Отмечает код погашенным. Возвращает False, если его уже погасили.
+
+        Условие `used_at IS NULL` стоит внутри UPDATE, а не в прочитанной
+        заранее строке: два нажатия в один момент иначе оба прошли бы
+        проверку и оба получили бы доступ по одному коду.
+        """
+        cur = self._conn.execute(
+            "UPDATE promo_codes SET used_by = ?, used_at = ? "
+            "WHERE code = ? AND used_at IS NULL",
+            (int(client_id), str(at), str(code)),
+        )
+        return cur.rowcount == 1
+
+    def promos(self, limit: int = 50) -> list[sqlite3.Row]:
+        """Коды от свежих к старым: владельцу надо видеть, что ещё не погашено."""
+        return list(
+            self._conn.execute(
+                "SELECT * FROM promo_codes ORDER BY created_at DESC, code LIMIT ?",
+                (int(limit),),
+            )
+        )
+
     def tokens_with_exp(self) -> list[tuple[int, str | None]]:
         """Сроки действия токенов по всем клиентам: пары (client_id, exp).
 

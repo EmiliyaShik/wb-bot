@@ -458,3 +458,19 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
 CREATE INDEX IF NOT EXISTS idx_events_level ON events(level, at);
+
+-- Промокоды: бесплатный доступ, который владелец выдаёт лично.
+-- Код живёт здесь, а не в config.toml: конфиг лежит в публичном репозитории,
+-- и код из него прочитал бы кто угодно.
+-- used_by заполняется ровно один раз, и это же делает код одноразовым:
+-- частичный уникальный индекс ниже не даёт второй записи с тем же кодом.
+CREATE TABLE IF NOT EXISTS promo_codes (
+    code       TEXT PRIMARY KEY,
+    module     TEXT NOT NULL DEFAULT 'all',
+    months     INTEGER NOT NULL DEFAULT 3,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    used_by    INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+    used_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_promo_codes_used ON promo_codes(used_at);

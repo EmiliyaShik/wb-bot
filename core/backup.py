@@ -231,6 +231,15 @@ class Incoming:
     fin_rows: int
 
 
+def _looks_like_gzip(archive: Path) -> bool:
+    """Беглая проверка по первым двум байтам, до всякого доверия к файлу."""
+    try:
+        with open(archive, "rb") as handle:
+            return handle.read(2) == b"\x1f\x8b"
+    except OSError:
+        return False
+
+
 def unpacked_size(archive: Path) -> int:
     """Размер распакованного по хвосту gzip, не распаковывая сам файл.
 
@@ -260,6 +269,13 @@ def stage(archive: Path, path: str | Path | None = None) -> Incoming:
     """
     folder = _data_dir(path)
     folder.mkdir(parents=True, exist_ok=True)
+
+    # Сначала убеждаемся, что это вообще gzip, и только потом верим его хвосту.
+    # В хвосте лежит размер распакованного, и у постороннего файла там
+    # случайное число: по нему бот решил бы, что не хватает места, и сказал бы
+    # человеку неправду вместо честного «это не архив».
+    if not _looks_like_gzip(archive):
+        raise RestoreProblem("это не архив gzip")
 
     need = int(unpacked_size(archive) * 1.1)
     free = shutil.disk_usage(folder).free

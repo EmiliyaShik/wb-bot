@@ -269,6 +269,13 @@ def test_admin_repo_has_no_open_sql(db_path):
         "trial",
         "trials",
         "start_trial",
+        # Промокоды это список самого владельца, а не данные клиента: из
+        # клиентского тут только отметка «кем погашен», и она нужна ровно
+        # для того, чтобы код не сработал дважды.
+        "promo_add",
+        "promo",
+        "promo_take",
+        "promos",
     }
     assert public <= allowed, f"в общем слое появились новые методы: {public - allowed}"
 

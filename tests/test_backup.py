@@ -369,7 +369,7 @@ async def test_restore_names_the_reason_and_keeps_the_base(filled, owner):
 
     await handler.restore_command(FakeUpdate(OWNER, message), Ctx(), path=filled)
 
-    assert "не распаковался" in message.sent[-1]
+    assert "не архив" in message.sent[-1]
     assert "цела и работает" in message.sent[-1]
     assert filled.read_bytes() == before
 
@@ -428,3 +428,19 @@ def test_the_prepared_file_leaves_no_companions(filled):
     backup.apply_pending(filled)
 
     assert not staged_wal.exists()
+
+
+def test_a_file_that_is_not_an_archive_is_named_so(filled):
+    """Мусорный файл не должен притворяться нехваткой места.
+
+    В хвосте gzip лежит размер распакованного. У постороннего файла там
+    случайное число, и проверка места, сделанная до проверки формата,
+    срабатывала или нет в зависимости от свободного диска.
+    """
+    archive = filled.parent / backup.INCOMING_NAME
+    archive.write_bytes("вовсе не архив".encode("utf-8"))
+
+    with pytest.raises(backup.RestoreProblem) as beda:
+        backup.stage(archive, filled)
+
+    assert "не архив" in str(beda.value)
