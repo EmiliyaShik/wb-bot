@@ -38,7 +38,10 @@ ZNACHENIYA = {
 # самого оператора в этот список попасть не могут, им место в переменных.
 CHUZHIE_NOMERA = {
     "1215156909",  # ООО «Продамус», платёжный сервис
+    "1111215003460",  # ОГРН ООО «Продамус»
     "318650100029452",  # ИП, который держит хостинг
+    "9714058267",  # ООО «МАХ», мессенджер
+    "1247700595230",  # ОГРН ООО «МАХ»
 }
 
 
@@ -143,6 +146,23 @@ def test_each_document_names_the_operator():
         text = legal.source(item.slug)
         imena = legal.used_fields(text)
         assert "SELLER_FIO" in imena or "SELLER_NAME_DATIVE" in imena, item.file
+
+
+MAX_DOKUMENTY = [one for one in legal.DOCUMENTS if one.slug.endswith("-max")]
+
+
+def test_max_documents_are_about_max(rekvizity):
+    """Документы бота в MAX не должны вести человека в Telegram и обратно."""
+    assert len(MAX_DOKUMENTY) == 4
+    for item in MAX_DOKUMENTY:
+        html = legal.page(item.slug)
+        adres = f"https://max.ru/id{ZNACHENIYA['SELLER_INN']}_bot"
+        assert f'href="{adres}"' in html, item.file
+        assert "{{" not in html, item.file
+        assert "@sytyminus_bot" not in html, item.file
+        telegram = [s for s in legal.source(item.slug).splitlines() if "Telegram" in s]
+        # Единственное законное упоминание: оплата в Telegram идёт отдельно.
+        assert len(telegram) == (1 if item.slug.startswith("oferta") else 0), item.file
 
 
 # --- подстановка -------------------------------------------------------------
